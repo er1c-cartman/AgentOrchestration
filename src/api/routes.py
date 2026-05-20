@@ -1,22 +1,37 @@
 """API route definitions."""
 
-from fastapi import APIRouter, HTTPException, Depends
-from typing import List, Dict, Optional
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+from typing import Dict, Optional
 
 from src.agent import AgentRegistry, AgentStatus
+from src.orchestrator import TaskScheduler
 
 router = APIRouter()
 registry = AgentRegistry()
+scheduler = TaskScheduler()
+
+
+class RawDeadLetterAccessRequest(BaseModel):
+    actor: str = Field(..., min_length=1)
+    reason: str = Field(..., min_length=1)
 
 
 @router.get("/agents")
-async def list_agents(status: Optional[str] = None, group: Optional[str] = None):
+async def list_agents(
+    status: Optional[str] = None,
+    group: Optional[str] = None,
+):
     status_filter = AgentStatus(status) if status else None
     return {"agents": registry.list(status=status_filter, group=group)}
 
 
 @router.post("/agents")
-async def register_agent(name: str, agent_type: str, config: Optional[Dict] = None):
+async def register_agent(
+    name: str,
+    agent_type: str,
+    config: Optional[Dict] = None,
+):
     agent_id = registry.register(name, agent_type, config)
     return {"agent_id": agent_id, "status": "registered"}
 
@@ -53,6 +68,47 @@ async def stop_agent(agent_id: str):
 @router.get("/agents/count")
 async def agent_count():
     return {"count": registry.count()}
+
+
+@router.get("/dead-letters")
+async def list_dead_letters():
+    return {"dead_letters": scheduler.list_dead_letters()}
+
+
+@router.get("/dead-letters/audit-log")
+async def dead_letter_audit_log():
+    return {"audit_log": scheduler.dead_letter_audit_log()}
+
+
+@router.get("/dead-letters/{entry_id}")
+async def get_dead_letter(entry_id: str):
+    try:
+        return scheduler.get_dead_letter(entry_id)
+    except KeyError:
+        raise HTTPException(
+            status_code=404,
+            detail="Dead-letter entry not found",
+        )
+
+
+@router.post("/dead-letters/{entry_id}/raw")
+async def get_raw_dead_letter(
+    entry_id: str,
+    access: RawDeadLetterAccessRequest,
+):
+    try:
+        return scheduler.get_raw_dead_letter(
+            entry_id,
+            actor=access.actor,
+            reason=access.reason,
+        )
+    except KeyError:
+        raise HTTPException(
+            status_code=404,
+            detail="Dead-letter entry not found",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 # 2019-03-18T11:10:18 update
 

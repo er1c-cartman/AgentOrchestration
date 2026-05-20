@@ -1,10 +1,11 @@
 """Task Scheduler — Priority-based task queuing and dispatch."""
 
-import asyncio
 import heapq
 import time
 from typing import Any, Dict, Optional
 from uuid import uuid4
+
+from src.orchestrator.dead_letter import DeadLetterQueueViewer
 
 
 class PriorityQueue:
@@ -36,25 +37,42 @@ class TaskScheduler:
         self._scheduled: Dict[str, float] = {}
         self._in_flight: Dict[str, Dict] = {}
         self._max_retries = 3
+        self.dead_letters = DeadLetterQueueViewer()
 
-    def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
-        task_id = str(uuid4())
+    def enqueue(
+        self,
+        task: Dict,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
+        task_id = task.get("id") or str(uuid4())
         task["id"] = task_id
         task["enqueued_at"] = time.time()
-        task["retries"] = 0
+        task.setdefault("retries", 0)
+        task["priority"] = priority
 
         if queue not in self._queues:
             self._queues[queue] = PriorityQueue()
         self._queues[queue].push(task, priority)
         return task_id
 
-    def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
+    def schedule(
+        self,
+        task: Dict,
+        delay: float,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
         task_id = str(uuid4())
         task["id"] = task_id
         self._scheduled[task_id] = time.time() + delay
         return task_id
 
-    async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
+    async def dequeue(
+        self,
+        queue: str = "default",
+        timeout: float = 1.0,
+    ) -> Optional[Dict]:
         now = time.time()
         expired = [tid for tid, t in self._scheduled.items() if t <= now]
         for tid in expired:
@@ -72,14 +90,36 @@ class TaskScheduler:
     def complete(self, task_id: str) -> bool:
         return self._in_flight.pop(task_id, None) is not None
 
-    def fail(self, task_id: str, queue: str = "default") -> bool:
+    def fail(
+        self,
+        task_id: str,
+        queue: str = "default",
+        reason: str = "task failed",
+    ) -> bool:
         task = self._in_flight.pop(task_id, None)
         if task:
-            task["retries"] += 1
+            task["retries"] = task.get("retries", 0) + 1
             if task["retries"] < self._max_retries:
                 self.enqueue(task, queue, priority=task.get("priority", 0))
                 return True
+            self.dead_letters.record(task, queue=queue, reason=reason)
         return False
+
+    def list_dead_letters(self):
+        return self.dead_letters.list_entries()
+
+    def get_dead_letter(self, entry_id: str):
+        return self.dead_letters.get_entry(entry_id)
+
+    def get_raw_dead_letter(self, entry_id: str, *, actor: str, reason: str):
+        return self.dead_letters.get_raw_entry(
+            entry_id,
+            actor=actor,
+            reason=reason,
+        )
+
+    def dead_letter_audit_log(self):
+        return self.dead_letters.audit_log()
 
 # 2019-04-25T08:37:12 update
 
