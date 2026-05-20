@@ -1,22 +1,61 @@
 """API route definitions."""
 
-from fastapi import APIRouter, HTTPException, Depends
-from typing import List, Dict, Optional
+from typing import Dict, Optional
+
+from fastapi import APIRouter, HTTPException, Request, status
+from pydantic import BaseModel, HttpUrl
 
 from src.agent import AgentRegistry, AgentStatus
+from src.api.auth import IntegrationAuthService, Principal
+from src.api.webhooks import WebhookStore
+from src.common.errors import AuthenticationError, AuthorizationError
 
 router = APIRouter()
 registry = AgentRegistry()
+auth_service = IntegrationAuthService()
+
+
+class WebhookCreate(BaseModel):
+    url: HttpUrl
+    description: Optional[str] = None
+
+
+webhook_store = WebhookStore()
+
+
+def _require_webhook_manager(request: Request, workspace_id: str) -> Principal:
+    try:
+        return auth_service.require_webhook_manager_from_headers(
+            request.headers,
+            workspace_id,
+        )
+    except AuthenticationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+        ) from exc
+    except AuthorizationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
 
 
 @router.get("/agents")
-async def list_agents(status: Optional[str] = None, group: Optional[str] = None):
+async def list_agents(
+    status: Optional[str] = None,
+    group: Optional[str] = None,
+):
     status_filter = AgentStatus(status) if status else None
     return {"agents": registry.list(status=status_filter, group=group)}
 
 
 @router.post("/agents")
-async def register_agent(name: str, agent_type: str, config: Optional[Dict] = None):
+async def register_agent(
+    name: str,
+    agent_type: str,
+    config: Optional[Dict] = None,
+):
     agent_id = registry.register(name, agent_type, config)
     return {"agent_id": agent_id, "status": "registered"}
 
@@ -53,6 +92,43 @@ async def stop_agent(agent_id: str):
 @router.get("/agents/count")
 async def agent_count():
     return {"count": registry.count()}
+
+
+@router.post(
+    "/workspaces/{workspace_id}/webhooks",
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_webhook(
+    workspace_id: str,
+    payload: WebhookCreate,
+    request: Request,
+):
+    principal = _require_webhook_manager(request, workspace_id)
+    webhook = webhook_store.create(
+        workspace_id,
+        str(payload.url),
+        payload.description,
+        principal.user_id,
+    )
+    return {"webhook": webhook}
+
+
+@router.get("/workspaces/{workspace_id}/webhooks")
+async def list_webhooks(workspace_id: str, request: Request):
+    _require_webhook_manager(request, workspace_id)
+    return {"webhooks": webhook_store.list(workspace_id)}
+
+
+@router.delete("/workspaces/{workspace_id}/webhooks/{webhook_id}")
+async def delete_webhook(
+    workspace_id: str,
+    webhook_id: str,
+    request: Request,
+):
+    _require_webhook_manager(request, workspace_id)
+    if not webhook_store.delete(workspace_id, webhook_id):
+        raise HTTPException(status_code=404, detail="Webhook not found")
+    return {"status": "deleted"}
 
 # 2019-03-18T11:10:18 update
 

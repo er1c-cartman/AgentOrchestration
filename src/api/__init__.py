@@ -1,9 +1,18 @@
 """REST API module for the orchestration platform."""
 
-from .server import create_app
-from .routes import router
-
 __all__ = ["create_app", "router"]
+
+
+def __getattr__(name):
+    if name == "create_app":
+        from .server import create_app
+
+        return create_app
+    if name == "router":
+        from .routes import router
+
+        return router
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # 2019-02-04T12:25:11 update
 
