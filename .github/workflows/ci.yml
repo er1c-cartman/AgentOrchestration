@@ -25,5 +25,7 @@ jobs:
         run: uv sync
       - name: Run tests
         run: uv run pytest --cov=src tests/
+      - name: Audit release workflow
+        run: uv run python scripts/audit_release_workflow.py
       - name: Lint
         run: uv run flake8 src/ tests/

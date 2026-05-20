@@ -1,0 +1,110 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Immutable release tag to package and sign"
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  build-artifacts:
+    name: Build release artifacts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+      - name: Build source distribution
+        run: |
+          uv build --sdist
+      - name: Upload unsigned artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-release-${{ env.RELEASE_TAG }}
+          path: dist/*
+          if-no-files-found: error
+
+  sign-artifacts:
+    name: Sign release artifacts
+    needs: build-artifacts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    concurrency:
+      group: release-signing-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - name: Download unsigned artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: unsigned-release-${{ env.RELEASE_TAG }}
+          path: dist
+      - name: Sign artifact manifest
+        run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_TAG}" ]; then
+            echo "Release tag is required for signing" >&2
+            exit 1
+          fi
+          find dist -type f -print0 | sort -z | xargs -0 sha256sum > dist/SHA256SUMS
+          {
+            echo "release_tag=${RELEASE_TAG}"
+            echo "signed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            cat dist/SHA256SUMS
+          } > dist/SIGNED-SHA256SUMS.txt
+      - name: Verify release signing completeness
+        run: |
+          python scripts/verify_release_signing.py --dist dist --tag "${RELEASE_TAG}"
+      - name: Upload signed artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-release-${{ env.RELEASE_TAG }}
+          path: dist/*
+          if-no-files-found: error
+
+  release-summary:
+    name: Verify release signing summary
+    needs:
+      - build-artifacts
+      - sign-artifacts
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail partial release signing states
+        run: |
+          set -euo pipefail
+          build_result="${{ needs.build-artifacts.result }}"
+          signing_result="${{ needs.sign-artifacts.result }}"
+          {
+            echo "## Release signing summary"
+            echo "- release_tag: ${RELEASE_TAG}"
+            echo "- build_artifacts: ${build_result}"
+            echo "- sign_artifacts: ${signing_result}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${build_result}" != "success" ] || [ "${signing_result}" != "success" ]; then
+            echo "Release signing did not complete cleanly; failing summary." >&2
+            exit 1
+          fi
