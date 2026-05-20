@@ -9,6 +9,17 @@ from typing import Dict, Optional
 
 logger = logging.getLogger(__name__)
 
+RESERVED_CHILD_ENV_KEYS = frozenset({"AO_AGENT_ID", "AO_AGENT_MODE"})
+
+
+def _reserved_env_overrides(env: Dict) -> list[str]:
+    reserved = {key.upper() for key in RESERVED_CHILD_ENV_KEYS}
+    return sorted(
+        key
+        for key in env
+        if key.upper() in reserved
+    )
+
 
 class RuntimeState(Enum):
     STOPPED = "stopped"
@@ -23,14 +34,32 @@ class AgentRuntime:
         self._processes: Dict[str, subprocess.Popen] = {}
         self._states: Dict[str, RuntimeState] = {}
 
-    def start(self, agent_id: str, command: list, env: Optional[Dict] = None) -> bool:
-        if agent_id in self._processes and self._processes[agent_id].poll() is None:
+    def start(
+        self,
+        agent_id: str,
+        command: list,
+        env: Optional[Dict] = None,
+    ) -> bool:
+        if (
+            agent_id in self._processes
+            and self._processes[agent_id].poll() is None
+        ):
             logger.warning(f"Agent {agent_id} is already running")
             return False
 
         self._states[agent_id] = RuntimeState.STARTING
         process_env = os.environ.copy()
         if env:
+            blocked_keys = _reserved_env_overrides(env)
+            if blocked_keys:
+                self._states[agent_id] = RuntimeState.STOPPED
+                logger.warning(
+                    "Rejected agent %s start with reserved "
+                    "environment override(s): %s",
+                    agent_id,
+                    ", ".join(blocked_keys),
+                )
+                return False
             process_env.update(env)
         process_env["AO_AGENT_ID"] = agent_id
 
