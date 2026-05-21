@@ -1,5 +1,22 @@
+import logging
+
 import pytest
-from src.orchestrator.scheduler import TaskScheduler
+from src.orchestrator.scheduler import (
+    PriorityQueue,
+    QueueCapacityError,
+    TaskScheduler,
+)
+
+
+class FailingQueue(PriorityQueue):
+    def push(self, item, priority=0):
+        raise RuntimeError("durable push failed")
+
+
+class PartiallyFailingQueue(PriorityQueue):
+    def push(self, item, priority=0):
+        super().push(item, priority)
+        raise RuntimeError("partial durable push failed")
 
 
 class TestTaskScheduler:
@@ -35,6 +52,71 @@ class TestTaskScheduler:
         import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
+
+    def test_enqueue_rejects_full_queue_without_mutating_task(self, caplog):
+        scheduler = TaskScheduler(max_queue_size=1)
+        scheduler.enqueue({"type": "first"})
+
+        task = {"type": "second"}
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(QueueCapacityError):
+                scheduler.enqueue(task)
+
+        assert task == {"type": "second"}
+        assert scheduler.available_capacity() == 0
+        assert "queue capacity rejected enqueue" in caplog.text
+
+    def test_enqueue_push_failure_releases_capacity_and_restores_task(
+        self,
+        caplog,
+    ):
+        scheduler = TaskScheduler(max_queue_size=1)
+        scheduler._queues["default"] = PartiallyFailingQueue()
+
+        task = {"type": "test"}
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(
+                RuntimeError,
+                match="partial durable push failed",
+            ):
+                scheduler.enqueue(task)
+
+        assert task == {"type": "test"}
+        assert len(scheduler._queues["default"]) == 0
+        assert scheduler.available_capacity() == 1
+        assert "queue enqueue rolled back" in caplog.text
+
+        scheduler._queues["default"] = PriorityQueue()
+        scheduler.enqueue({"type": "next"})
+        assert scheduler.available_capacity() == 0
+
+    def test_failed_retry_preserves_in_flight_when_enqueue_rolls_back(
+        self,
+        caplog,
+    ):
+        scheduler = TaskScheduler(max_queue_size=1)
+        task_id = scheduler.enqueue({"type": "test"}, priority=5)
+
+        import asyncio
+        task = asyncio.run(scheduler.dequeue())
+        assert task["id"] == task_id
+
+        scheduler._queues["default"] = FailingQueue()
+        with caplog.at_level(logging.WARNING):
+            assert not scheduler.fail(task_id)
+        assert scheduler._in_flight[task_id]["retries"] == 0
+        assert len(scheduler._queues["default"]) == 0
+        assert scheduler.available_capacity() == 1
+        assert "retry enqueue deferred after rollback" in caplog.text
+
+        scheduler._queues["default"] = PriorityQueue()
+        assert scheduler.fail(task_id)
+        assert task_id not in scheduler._in_flight
+
+        retry = asyncio.run(scheduler.dequeue())
+        assert retry["id"] == task_id
+        assert retry["retries"] == 1
+        assert retry["priority"] == 5
 
 # 2019-01-09T19:07:03 update
 

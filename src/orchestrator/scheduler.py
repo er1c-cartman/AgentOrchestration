@@ -1,10 +1,17 @@
 """Task Scheduler — Priority-based task queuing and dispatch."""
 
-import asyncio
 import heapq
+import logging
 import time
-from typing import Any, Dict, Optional
+from collections import defaultdict
+from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
+
+logger = logging.getLogger(__name__)
+
+
+class QueueCapacityError(RuntimeError):
+    """Raised when a queue cannot accept another task."""
 
 
 class PriorityQueue:
@@ -29,32 +36,141 @@ class PriorityQueue:
     def __len__(self) -> int:
         return len(self._queue)
 
+    def snapshot(self) -> Tuple[List[Any], int]:
+        return list(self._queue), self._counter
+
+    def rollback(self, snapshot: Tuple[List[Any], int]) -> None:
+        queued_items, counter = snapshot
+        self._queue = list(queued_items)
+        self._counter = counter
+
 
 class TaskScheduler:
-    def __init__(self):
+    def __init__(self, max_queue_size: Optional[int] = None):
         self._queues: Dict[str, PriorityQueue] = {}
         self._scheduled: Dict[str, float] = {}
         self._in_flight: Dict[str, Dict] = {}
         self._max_retries = 3
+        self.max_queue_size = max_queue_size
+        self._capacity_reservations: Dict[str, int] = defaultdict(int)
 
-    def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
+    def enqueue(
+        self,
+        task: Dict,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
         task_id = str(uuid4())
-        task["id"] = task_id
-        task["enqueued_at"] = time.time()
-        task["retries"] = 0
-
-        if queue not in self._queues:
-            self._queues[queue] = PriorityQueue()
-        self._queues[queue].push(task, priority)
+        self._push_task(
+            task,
+            queue=queue,
+            priority=priority,
+            task_id=task_id,
+            retries=0,
+        )
         return task_id
 
-    def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
+    def _push_task(
+        self,
+        task: Dict,
+        *,
+        queue: str,
+        priority: int,
+        task_id: str,
+        retries: int,
+    ) -> None:
+        original_task = dict(task)
+        created_queue = False
+        queue_snapshot = None
+        self._reserve_capacity(queue)
+        try:
+            task["id"] = task_id
+            task["enqueued_at"] = time.time()
+            task["retries"] = retries
+            task["priority"] = priority
+
+            if queue not in self._queues:
+                self._queues[queue] = PriorityQueue()
+                created_queue = True
+            queue_obj = self._queues[queue]
+            if hasattr(queue_obj, "snapshot"):
+                queue_snapshot = queue_obj.snapshot()
+            queue_obj.push(task, priority)
+        except Exception:
+            if (
+                queue_snapshot is not None
+                and queue in self._queues
+                and hasattr(self._queues[queue], "rollback")
+            ):
+                self._queues[queue].rollback(queue_snapshot)
+            if (
+                created_queue
+                and queue in self._queues
+                and len(self._queues[queue]) == 0
+            ):
+                self._queues.pop(queue, None)
+            task.clear()
+            task.update(original_task)
+            logger.warning(
+                "queue enqueue rolled back",
+                extra={"queue": queue, "task_id": task_id},
+            )
+            raise
+        finally:
+            self._release_capacity_reservation(queue)
+
+    def _reserve_capacity(self, queue: str) -> None:
+        if self.max_queue_size is None:
+            return
+        used = len(self._queues.get(queue, ()))
+        used += self._capacity_reservations[queue]
+        if used >= self.max_queue_size:
+            logger.warning(
+                "queue capacity rejected enqueue",
+                extra={"queue": queue, "capacity": self.max_queue_size},
+            )
+            raise QueueCapacityError(f"queue {queue!r} is at capacity")
+        self._capacity_reservations[queue] += 1
+
+    def _release_capacity_reservation(self, queue: str) -> None:
+        if self.max_queue_size is None:
+            return
+        if self._capacity_reservations[queue] > 0:
+            self._capacity_reservations[queue] -= 1
+
+    def available_capacity(self, queue: str = "default") -> Optional[int]:
+        if self.max_queue_size is None:
+            return None
+        used = len(self._queues.get(queue, ()))
+        used += self._capacity_reservations[queue]
+        return self.max_queue_size - used
+
+    def _enqueue_retry(self, task: Dict, queue: str, priority: int) -> None:
+        self._push_task(
+            task,
+            queue=queue,
+            priority=priority,
+            task_id=task["id"],
+            retries=task["retries"] + 1,
+        )
+
+    def schedule(
+        self,
+        task: Dict,
+        delay: float,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
         task_id = str(uuid4())
         task["id"] = task_id
         self._scheduled[task_id] = time.time() + delay
         return task_id
 
-    async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
+    async def dequeue(
+        self,
+        queue: str = "default",
+        timeout: float = 1.0,
+    ) -> Optional[Dict]:
         now = time.time()
         expired = [tid for tid, t in self._scheduled.items() if t <= now]
         for tid in expired:
@@ -73,12 +189,25 @@ class TaskScheduler:
         return self._in_flight.pop(task_id, None) is not None
 
     def fail(self, task_id: str, queue: str = "default") -> bool:
-        task = self._in_flight.pop(task_id, None)
+        task = self._in_flight.get(task_id)
         if task:
-            task["retries"] += 1
-            if task["retries"] < self._max_retries:
-                self.enqueue(task, queue, priority=task.get("priority", 0))
+            if task["retries"] + 1 < self._max_retries:
+                retry_task = dict(task)
+                try:
+                    self._enqueue_retry(
+                        retry_task,
+                        queue,
+                        priority=task.get("priority", 0),
+                    )
+                except Exception:
+                    logger.warning(
+                        "retry enqueue deferred after rollback",
+                        extra={"queue": queue, "task_id": task_id},
+                    )
+                    return False
+                self._in_flight.pop(task_id, None)
                 return True
+            self._in_flight.pop(task_id, None)
         return False
 
 # 2019-04-25T08:37:12 update
