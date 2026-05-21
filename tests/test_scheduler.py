@@ -1,4 +1,6 @@
-import pytest
+import asyncio
+import logging
+
 from src.orchestrator.scheduler import TaskScheduler
 
 
@@ -12,7 +14,6 @@ class TestTaskScheduler:
 
     def test_dequeue_task(self):
         self.scheduler.enqueue({"type": "test", "payload": {"data": 1}})
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert task is not None
         assert task["type"] == "test"
@@ -20,21 +21,86 @@ class TestTaskScheduler:
     def test_enqueue_multiple_priorities(self):
         self.scheduler.enqueue({"type": "low"}, priority=1)
         self.scheduler.enqueue({"type": "high"}, priority=10)
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert task["type"] == "high"
 
     def test_complete_task(self):
         self.scheduler.enqueue({"type": "test"})
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.complete(task["id"])
 
     def test_fail_task_with_retry(self):
         self.scheduler.enqueue({"type": "test"})
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
+
+    def test_reclaim_worker_disconnect_redelivers_task(self, caplog):
+        task_id = self.scheduler.enqueue(
+            {"type": "test", "payload": {"private": "do-not-log"}},
+            priority=7,
+        )
+        reserved = asyncio.run(
+            self.scheduler.dequeue(worker_id="worker-a")
+        )
+
+        with caplog.at_level(logging.WARNING):
+            reclaimed = self.scheduler.reclaim_abandoned_reserved_jobs(
+                worker_id="worker-a"
+            )
+
+        assert reclaimed == [task_id]
+        assert not self.scheduler.complete(task_id, worker_id="worker-a")
+        redelivered = asyncio.run(
+            self.scheduler.dequeue(worker_id="worker-b")
+        )
+        assert redelivered["id"] == reserved["id"]
+        assert redelivered["type"] == "test"
+        assert redelivered["reserved_by"] == "worker-b"
+        assert self.scheduler.complete(task_id, worker_id="worker-b")
+        assert "do-not-log" not in caplog.text
+
+    def test_reclaim_is_idempotent_after_worker_disconnect(self):
+        task_id = self.scheduler.enqueue({"type": "test"})
+        asyncio.run(self.scheduler.dequeue(worker_id="worker-a"))
+
+        assert self.scheduler.reclaim_abandoned_reserved_jobs(
+            worker_id="worker-a"
+        ) == [task_id]
+        assert self.scheduler.reclaim_abandoned_reserved_jobs(
+            worker_id="worker-a"
+        ) == []
+
+    def test_expired_reservation_is_swept_without_worker_id(self):
+        task_id = self.scheduler.enqueue({"type": "test"})
+        reserved = asyncio.run(
+            self.scheduler.dequeue(
+                worker_id="worker-a",
+                reservation_timeout=0.01,
+            )
+        )
+
+        reclaimed = self.scheduler.reclaim_abandoned_reserved_jobs(
+            now=reserved["reservation_deadline"] + 0.01
+        )
+        assert reclaimed == [task_id]
+        redelivered = asyncio.run(
+            self.scheduler.dequeue(worker_id="worker-b")
+        )
+        assert redelivered["id"] == task_id
+
+    def test_active_reservation_is_not_reclaimed_before_deadline(self):
+        task_id = self.scheduler.enqueue({"type": "test"})
+        reserved = asyncio.run(
+            self.scheduler.dequeue(
+                worker_id="worker-a",
+                reservation_timeout=60.0,
+            )
+        )
+
+        assert self.scheduler.reclaim_abandoned_reserved_jobs(
+            now=reserved["reservation_deadline"] - 1.0
+        ) == []
+        assert self.scheduler.complete(task_id, worker_id="worker-a")
 
 # 2019-01-09T19:07:03 update
 
