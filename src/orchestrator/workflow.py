@@ -1,8 +1,93 @@
 """Workflow Manager — Defines and executes multi-step agent workflows."""
 
+import logging
+from collections.abc import Mapping
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
+
+
+logger = logging.getLogger(__name__)
+
+RESERVED_WORKFLOW_METADATA_KEYS = frozenset(
+    {
+        "agent_id",
+        "created_at",
+        "description",
+        "error",
+        "handler",
+        "id",
+        "lifecycle_state",
+        "metadata",
+        "name",
+        "result",
+        "retries",
+        "run_id",
+        "state",
+        "status",
+        "steps",
+        "task_id",
+        "timeout",
+        "updated_at",
+        "workflow_id",
+    }
+)
+RESERVED_WORKFLOW_METADATA_PREFIXES = ("_", "ao:", "internal:", "system:")
+
+
+class WorkflowMetadataError(ValueError):
+    """Raised when user workflow metadata violates reserved runtime fields."""
+
+    def __init__(self, scope: str, reason: str):
+        self.scope = scope
+        self.reason = reason
+        super().__init__(f"{scope} metadata failed validation: {reason}")
+
+
+def _reject_metadata(scope: str, reason: str, key_count: int) -> None:
+    logger.warning(
+        "Rejected %s metadata during workflow validation: "
+        "reason=%s key_count=%s",
+        scope,
+        reason,
+        key_count,
+    )
+    raise WorkflowMetadataError(scope, reason)
+
+
+def validate_user_metadata(
+    metadata: Optional[Dict[str, Any]],
+    scope: str = "workflow",
+) -> Dict[str, Any]:
+    """Return a safe copy of user metadata or reject runtime-owned keys."""
+
+    if metadata is None:
+        return {}
+    if not isinstance(metadata, Mapping):
+        _reject_metadata(scope, "not_mapping", 0)
+
+    validated: Dict[str, Any] = {}
+    normalized_keys: Dict[str, str] = {}
+    key_count = len(metadata)
+
+    for key, value in metadata.items():
+        if not isinstance(key, str):
+            _reject_metadata(scope, "non_string_key", key_count)
+
+        normalized_key = key.strip().lower()
+        if not normalized_key:
+            _reject_metadata(scope, "blank_key", key_count)
+        if normalized_key in normalized_keys:
+            _reject_metadata(scope, "duplicate_key", key_count)
+        if normalized_key in RESERVED_WORKFLOW_METADATA_KEYS:
+            _reject_metadata(scope, "reserved_key", key_count)
+        if normalized_key.startswith(RESERVED_WORKFLOW_METADATA_PREFIXES):
+            _reject_metadata(scope, "reserved_prefix", key_count)
+
+        normalized_keys[normalized_key] = key
+        validated[key] = value
+
+    return validated
 
 
 class StepStatus(Enum):
@@ -14,27 +99,50 @@ class StepStatus(Enum):
 
 
 class WorkflowStep:
-    def __init__(self, name: str, handler: Callable, retries: int = 0, timeout: int = 300):
+    def __init__(
+        self,
+        name: str,
+        handler: Callable,
+        retries: int = 0,
+        timeout: int = 300,
+        metadata: Optional[Dict[str, Any]] = None,
+    ):
+        validated_metadata = validate_user_metadata(
+            metadata,
+            scope="workflow-step",
+        )
         self.id = str(uuid4())
         self.name = name
         self.handler = handler
         self.retries = retries
         self.timeout = timeout
+        self.metadata = validated_metadata
         self.status = StepStatus.PENDING
         self.result: Any = None
         self.error: Optional[str] = None
 
 
 class Workflow:
-    def __init__(self, name: str, description: str = ""):
+    def __init__(
+        self,
+        name: str,
+        description: str = "",
+        metadata: Optional[Dict[str, Any]] = None,
+    ):
+        validated_metadata = validate_user_metadata(metadata, scope="workflow")
         self.id = str(uuid4())
         self.name = name
         self.description = description
+        self.metadata = validated_metadata
         self.steps: List[WorkflowStep] = []
         self._step_map: Dict[str, WorkflowStep] = {}
         self.status = StepStatus.PENDING
 
     def add_step(self, step: WorkflowStep) -> "Workflow":
+        step.metadata = validate_user_metadata(
+            getattr(step, "metadata", None),
+            scope="workflow-step",
+        )
         self.steps.append(step)
         self._step_map[step.id] = step
         return self
@@ -46,9 +154,25 @@ class Workflow:
 class WorkflowManager:
     def __init__(self):
         self._workflows: Dict[str, Workflow] = {}
+        self._metadata_rejection_audit: List[Dict[str, str]] = []
 
-    def create_workflow(self, name: str, description: str = "") -> Workflow:
-        workflow = Workflow(name, description)
+    def create_workflow(
+        self,
+        name: str,
+        description: str = "",
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Workflow:
+        try:
+            workflow = Workflow(name, description, metadata=metadata)
+        except WorkflowMetadataError as exc:
+            self._metadata_rejection_audit.append(
+                {
+                    "scope": exc.scope,
+                    "reason": exc.reason,
+                    "decision": "rejected",
+                }
+            )
+            raise
         self._workflows[workflow.id] = workflow
         return workflow
 
@@ -60,6 +184,9 @@ class WorkflowManager:
 
     def delete_workflow(self, workflow_id: str) -> bool:
         return self._workflows.pop(workflow_id, None) is not None
+
+    def metadata_rejection_audit(self) -> List[Dict[str, str]]:
+        return list(self._metadata_rejection_audit)
 
     def execute_workflow(self, workflow_id: str) -> bool:
         workflow = self._workflows.get(workflow_id)
