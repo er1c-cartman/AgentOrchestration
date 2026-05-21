@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from src.common.config import Config
 
@@ -9,6 +11,44 @@ class TestConfig:
         config = Config(str(config_file))
         assert config.get("app.name") == "test"
         assert config.get("app.port") == 8080
+
+    def test_load_malformed_config_preserves_previous_state(self, tmp_path):
+        config = Config()
+        config.set("app.name", "stable")
+        config.set("app.port", 8080)
+
+        config_file = tmp_path / "broken.json"
+        config_file.write_text('{"app":')
+
+        with pytest.raises(json.JSONDecodeError):
+            config.load(str(config_file))
+
+        assert config.get("app.name") == "stable"
+        assert config.get("app.port") == 8080
+
+    def test_load_invalid_root_preserves_previous_state(self, tmp_path):
+        config = Config()
+        config.set("app.name", "stable")
+
+        config_file = tmp_path / "list.json"
+        config_file.write_text('["not", "a", "mapping"]')
+
+        with pytest.raises(ValueError, match="JSON object"):
+            config.load(str(config_file))
+
+        assert config.get("app.name") == "stable"
+
+    def test_load_valid_config_replaces_previous_state(self, tmp_path):
+        config = Config()
+        config.set("old.value", "removed")
+
+        config_file = tmp_path / "next.json"
+        config_file.write_text('{"app": {"name": "next"}}')
+
+        config.load(str(config_file))
+
+        assert config.get("app.name") == "next"
+        assert config.get("old.value", "missing") == "missing"
 
     def test_default_value(self):
         config = Config()

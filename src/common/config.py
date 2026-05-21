@@ -14,7 +14,10 @@ class Config:
 
     def load(self, path: str) -> None:
         with open(path) as f:
-            self._data = json.load(f)
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            raise ValueError("Configuration root must be a JSON object")
+        self._data = loaded
 
     def _load_env_overrides(self) -> None:
         prefix = "AO_"
