@@ -1,8 +1,139 @@
 """Workflow Manager — Defines and executes multi-step agent workflows."""
 
+import logging
+import re
+from collections.abc import Mapping
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
+
+
+logger = logging.getLogger(__name__)
+
+TIMEOUT_UNITS = {
+    "timeout_seconds": 1.0,
+    "timeout_ms": 0.001,
+    "timeout_milliseconds": 0.001,
+    "timeout_minutes": 60.0,
+}
+TIMEOUT_TEXT_PATTERN = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|m|min|mins)?\s*$"
+)
+TIMEOUT_TEXT_UNITS = {
+    None: 1.0,
+    "s": 1.0,
+    "sec": 1.0,
+    "secs": 1.0,
+    "ms": 0.001,
+    "m": 60.0,
+    "min": 60.0,
+    "mins": 60.0,
+}
+
+
+class WorkflowDefinitionError(ValueError):
+    """Raised when a workflow definition is rejected before registration."""
+
+    def __init__(self, scope: str, reason: str):
+        self.scope = scope
+        self.reason = reason
+        super().__init__(f"{scope} definition failed validation: {reason}")
+
+
+def _reject_definition(scope: str, reason: str, field_count: int) -> None:
+    logger.warning(
+        "Rejected %s workflow definition: reason=%s field_count=%s",
+        scope,
+        reason,
+        field_count,
+    )
+    raise WorkflowDefinitionError(scope, reason)
+
+
+def _coerce_timeout_value(
+    value: Any,
+    unit_multiplier: float,
+    scope: str,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        _reject_definition(scope, "invalid_timeout_value", 1)
+    seconds = float(value) * unit_multiplier
+    if seconds <= 0:
+        _reject_definition(scope, "non_positive_timeout", 1)
+    return int(seconds)
+
+
+def parse_timeout_seconds(
+    definition: Dict[str, Any],
+    default: int = 300,
+    scope: str = "workflow",
+) -> int:
+    """Parse one timeout unit from a workflow definition."""
+
+    if not isinstance(definition, Mapping):
+        _reject_definition(scope, "not_mapping", 0)
+
+    generic_present = definition.get("timeout") is not None
+    explicit_fields = [
+        field
+        for field in TIMEOUT_UNITS
+        if definition.get(field) is not None
+    ]
+    if generic_present and explicit_fields:
+        _reject_definition(
+            scope,
+            "conflicting_timeout_units",
+            len(explicit_fields) + 1,
+        )
+    if len(explicit_fields) > 1:
+        _reject_definition(
+            scope,
+            "conflicting_timeout_units",
+            len(explicit_fields),
+        )
+
+    if explicit_fields:
+        field = explicit_fields[0]
+        return _coerce_timeout_value(
+            definition[field],
+            TIMEOUT_UNITS[field],
+            scope,
+        )
+
+    timeout = definition.get("timeout")
+    if timeout is None:
+        return default
+    if isinstance(timeout, Mapping):
+        nested_fields = [
+            field
+            for field in TIMEOUT_UNITS
+            if timeout.get(field.removeprefix("timeout_")) is not None
+        ]
+        if len(nested_fields) != 1:
+            reason = (
+                "missing_timeout_unit"
+                if not nested_fields
+                else "conflicting_timeout_units"
+            )
+            _reject_definition(scope, reason, len(nested_fields))
+        field = nested_fields[0]
+        nested_key = field.removeprefix("timeout_")
+        return _coerce_timeout_value(
+            timeout[nested_key],
+            TIMEOUT_UNITS[field],
+            scope,
+        )
+    if isinstance(timeout, str):
+        match = TIMEOUT_TEXT_PATTERN.match(timeout)
+        if not match:
+            _reject_definition(scope, "invalid_timeout_value", 1)
+        amount, unit = match.groups()
+        return _coerce_timeout_value(
+            float(amount),
+            TIMEOUT_TEXT_UNITS[unit],
+            scope,
+        )
+    return _coerce_timeout_value(timeout, 1.0, scope)
 
 
 class StepStatus(Enum):
@@ -14,7 +145,13 @@ class StepStatus(Enum):
 
 
 class WorkflowStep:
-    def __init__(self, name: str, handler: Callable, retries: int = 0, timeout: int = 300):
+    def __init__(
+        self,
+        name: str,
+        handler: Callable,
+        retries: int = 0,
+        timeout: int = 300,
+    ):
         self.id = str(uuid4())
         self.name = name
         self.handler = handler
@@ -46,11 +183,57 @@ class Workflow:
 class WorkflowManager:
     def __init__(self):
         self._workflows: Dict[str, Workflow] = {}
+        self._definition_rejection_audit: List[Dict[str, str]] = []
 
     def create_workflow(self, name: str, description: str = "") -> Workflow:
         workflow = Workflow(name, description)
         self._workflows[workflow.id] = workflow
         return workflow
+
+    def create_workflow_from_definition(
+        self,
+        definition: Dict[str, Any],
+        handlers: Optional[Dict[str, Callable]] = None,
+    ) -> Workflow:
+        try:
+            workflow_timeout = parse_timeout_seconds(
+                definition,
+                scope="workflow",
+            )
+            workflow = Workflow(
+                definition.get("name", "workflow"),
+                definition.get("description", ""),
+            )
+            for step_definition in definition.get("steps", []):
+                step_timeout = parse_timeout_seconds(
+                    step_definition,
+                    default=workflow_timeout,
+                    scope="workflow-step",
+                )
+                handler_name = step_definition.get("handler")
+                handler = (handlers or {}).get(handler_name, lambda: None)
+                workflow.add_step(
+                    WorkflowStep(
+                        step_definition.get("name", "step"),
+                        handler,
+                        timeout=step_timeout,
+                    )
+                )
+        except WorkflowDefinitionError as exc:
+            self._definition_rejection_audit.append(
+                {
+                    "scope": exc.scope,
+                    "reason": exc.reason,
+                    "decision": "rejected",
+                }
+            )
+            raise
+
+        self._workflows[workflow.id] = workflow
+        return workflow
+
+    def definition_rejection_audit(self) -> List[Dict[str, str]]:
+        return list(self._definition_rejection_audit)
 
     def get_workflow(self, workflow_id: str) -> Optional[Workflow]:
         return self._workflows.get(workflow_id)
