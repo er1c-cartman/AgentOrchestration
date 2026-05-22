@@ -1,9 +1,14 @@
 """Agent Executor — Handles task execution within agent sandboxes."""
 
 import asyncio
+import json
 import time
 from typing import Any, Callable, Dict, Optional
 from uuid import uuid4
+
+
+class ResultSerializationError(ValueError):
+    """Raised when a handler result cannot be persisted as JSON."""
 
 
 class AgentExecutor:
@@ -13,7 +18,12 @@ class AgentExecutor:
         self._active_tasks: Dict[str, asyncio.Task] = {}
         self._results: Dict[str, Any] = {}
 
-    async def execute(self, agent_id: str, task: Dict[str, Any], handler: Callable) -> str:
+    async def execute(
+        self,
+        agent_id: str,
+        task: Dict[str, Any],
+        handler: Callable,
+    ) -> str:
         execution_id = str(uuid4())
         async with self._semaphore:
             task_obj = asyncio.create_task(
@@ -23,17 +33,30 @@ class AgentExecutor:
             try:
                 result = await task_obj
                 self._results[execution_id] = result
-            except Exception as e:
-                self._results[execution_id] = {"error": str(e)}
+            except Exception as exc:
+                self._results[execution_id] = {
+                    "execution_id": execution_id,
+                    "agent_id": agent_id,
+                    "task_id": task.get("id"),
+                    "error": str(exc),
+                    "error_type": exc.__class__.__name__,
+                    "timestamp": time.time(),
+                }
             finally:
                 self._active_tasks.pop(execution_id, None)
         return execution_id
 
-    async def _run_execution(self, exec_id: str, agent_id: str, task: Dict, handler: Callable) -> Any:
+    async def _run_execution(
+        self,
+        exec_id: str,
+        agent_id: str,
+        task: Dict,
+        handler: Callable,
+    ) -> Any:
         start = time.time()
         result = await handler(agent_id, task)
         duration = time.time() - start
-        return {
+        record = {
             "execution_id": exec_id,
             "agent_id": agent_id,
             "task_id": task.get("id"),
@@ -41,6 +64,16 @@ class AgentExecutor:
             "duration": duration,
             "timestamp": time.time(),
         }
+        self._validate_json_result(record)
+        return record
+
+    def _validate_json_result(self, record: Dict[str, Any]) -> None:
+        try:
+            json.dumps(record, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ResultSerializationError(
+                "Execution result is not JSON serializable"
+            ) from exc
 
     def get_result(self, execution_id: str) -> Optional[Any]:
         return self._results.get(execution_id)
@@ -56,7 +89,10 @@ class AgentExecutor:
         for task in self._active_tasks.values():
             task.cancel()
         if self._active_tasks:
-            await asyncio.gather(*self._active_tasks.values(), return_exceptions=True)
+            await asyncio.gather(
+                *self._active_tasks.values(),
+                return_exceptions=True,
+            )
 
 # 2019-01-31T14:19:34 update
 
