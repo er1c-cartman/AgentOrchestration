@@ -4,8 +4,9 @@ import os
 import signal
 import subprocess
 import logging
+import threading
 from enum import Enum
-from typing import Dict, Optional
+from typing import BinaryIO, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -22,9 +23,18 @@ class AgentRuntime:
     def __init__(self):
         self._processes: Dict[str, subprocess.Popen] = {}
         self._states: Dict[str, RuntimeState] = {}
+        self._drainers: Dict[str, List[threading.Thread]] = {}
 
-    def start(self, agent_id: str, command: list, env: Optional[Dict] = None) -> bool:
-        if agent_id in self._processes and self._processes[agent_id].poll() is None:
+    def start(
+        self,
+        agent_id: str,
+        command: list,
+        env: Optional[Dict] = None,
+    ) -> bool:
+        if (
+            agent_id in self._processes
+            and self._processes[agent_id].poll() is None
+        ):
             logger.warning(f"Agent {agent_id} is already running")
             return False
 
@@ -42,6 +52,10 @@ class AgentRuntime:
                 stderr=subprocess.PIPE,
             )
             self._processes[agent_id] = proc
+            self._drainers[agent_id] = self._start_pipe_drainers(
+                agent_id,
+                proc,
+            )
             self._states[agent_id] = RuntimeState.RUNNING
             logger.info(f"Agent {agent_id} started (PID: {proc.pid})")
             return True
@@ -64,6 +78,7 @@ class AgentRuntime:
             proc.wait()
 
         self._states[agent_id] = RuntimeState.STOPPED
+        self._join_pipe_drainers(agent_id)
         logger.info(f"Agent {agent_id} stopped")
         return True
 
@@ -76,6 +91,60 @@ class AgentRuntime:
     def is_running(self, agent_id: str) -> bool:
         proc = self._processes.get(agent_id)
         return proc is not None and proc.poll() is None
+
+    def _start_pipe_drainers(
+        self,
+        agent_id: str,
+        proc: subprocess.Popen,
+    ) -> List[threading.Thread]:
+        drainers = []
+        for name, pipe in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+            if pipe is None:
+                continue
+            thread = threading.Thread(
+                target=self._drain_pipe,
+                args=(agent_id, name, pipe),
+                name=f"ao-agent-{agent_id}-{name}-drain",
+                daemon=True,
+            )
+            thread.start()
+            drainers.append(thread)
+        return drainers
+
+    def _drain_pipe(
+        self,
+        agent_id: str,
+        stream_name: str,
+        pipe: BinaryIO,
+    ) -> None:
+        try:
+            for raw_line in iter(pipe.readline, b""):
+                if not raw_line:
+                    break
+                line = raw_line.decode(errors="replace").rstrip()
+                if line:
+                    logger.debug(
+                        "Agent %s %s: %s",
+                        agent_id,
+                        stream_name,
+                        line,
+                    )
+        except Exception as exc:
+            logger.debug(
+                "Agent %s %s drain stopped: %s",
+                agent_id,
+                stream_name,
+                exc,
+            )
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    def _join_pipe_drainers(self, agent_id: str, timeout: float = 1.0) -> None:
+        for thread in self._drainers.pop(agent_id, []):
+            thread.join(timeout=timeout)
 
 # 2019-01-11T10:56:26 update
 
