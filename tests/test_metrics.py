@@ -1,4 +1,5 @@
-import pytest
+from datetime import datetime, timezone
+
 from src.common.metrics import MetricsCollector
 
 
@@ -23,6 +24,18 @@ class TestMetricsCollector:
         snapshot = self.metrics.snapshot()
         assert snapshot["histograms"]["response.time"]["count"] == 2
         assert snapshot["histograms"]["response.time"]["avg"] == 1.0
+
+    def test_snapshot_collected_at_timestamp(self):
+        before = datetime.now(timezone.utc)
+        snapshot = self.metrics.snapshot()
+        after = datetime.now(timezone.utc)
+
+        collected_at = snapshot["collected_at"]
+        assert collected_at.endswith("Z")
+        collected_at_dt = datetime.fromisoformat(
+            collected_at.replace("Z", "+00:00")
+        )
+        assert before <= collected_at_dt <= after
 
     def test_timer(self):
         self.metrics.start_timer("operation")
